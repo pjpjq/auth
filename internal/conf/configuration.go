@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"regexp"
 	"strings"
@@ -24,6 +25,12 @@ const defaultMinPasswordLength int = 6
 const defaultChallengeExpiryDuration float64 = 300
 const defaultFactorExpiryDuration time.Duration = 300 * time.Second
 const defaultFlowStateExpiryDuration time.Duration = 300 * time.Second
+
+// maxOtpExp is the largest OTP validity window, in seconds, that survives
+// conversion to a time.Duration, which counts nanoseconds in an int64. That is
+// roughly 292 years. ApplyDefaults clamps OtpExp to it so the conversion cannot
+// overflow into a negative duration, which would expire tokens at creation.
+const maxOtpExp uint = math.MaxInt64 / uint(time.Second)
 
 // See: https://www.postgresql.org/docs/7.0/syntax525.htm
 var postgresNamesRegexp = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
@@ -85,8 +92,19 @@ type AnonymousProviderConfiguration struct {
 
 // CustomOAuthConfiguration holds configuration for custom OAuth and OIDC providers
 type CustomOAuthConfiguration struct {
-	Enabled      bool `json:"enabled" split_words:"true" default:"true"`
-	MaxProviders int  `json:"max_providers" split_words:"true" default:"0"`
+	Enabled      bool   `json:"enabled" split_words:"true" default:"true"`
+	MaxProviders int    `json:"max_providers" split_words:"true" default:"0"`
+	ExternalURL  string `json:"external_url,omitempty" split_words:"true"`
+}
+
+func (c *CustomOAuthConfiguration) Validate() error {
+	if c.ExternalURL != "" {
+		if _, err := url.ParseRequestURI(c.ExternalURL); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 type EmailProviderConfiguration struct {
@@ -95,12 +113,6 @@ type EmailProviderConfiguration struct {
 	AuthorizedAddresses []string `json:"authorized_addresses" split_words:"true"`
 
 	MagicLinkEnabled bool `json:"magic_link_enabled" default:"true" split_words:"true"`
-}
-
-type DBAdvisorConfiguration struct {
-	Enabled             bool          `json:"enabled" default:"true"`
-	SamplingInterval    time.Duration `json:"sampling_interval" split_words:"true" default:"200ms"`
-	ObservationInterval time.Duration `json:"observation_interval" split_words:"true" default:"20s"`
 }
 
 // DBConfiguration holds all the database related configuration.
@@ -121,8 +133,6 @@ type DBConfiguration struct {
 	HealthCheckPeriod time.Duration `json:"health_check_period" split_words:"true"`
 	MigrationsPath    string        `json:"migrations_path" split_words:"true" default:"./migrations"`
 	CleanupEnabled    bool          `json:"cleanup_enabled" split_words:"true" default:"false"`
-
-	Advisor DBAdvisorConfiguration `json:"advisor"`
 }
 
 func (c *DBConfiguration) Validate() error {
@@ -165,16 +175,47 @@ type PhoneFactorTypeConfiguration struct {
 	Template     string             `json:"template"`
 }
 
+type RecoveryCodesFactorTypeConfiguration struct {
+	EnrollEnabled     bool          `json:"enroll_enabled" split_words:"true" default:"false"`
+	VerifyEnabled     bool          `json:"verify_enabled" split_words:"true" default:"false"`
+	Count             int           `json:"count" default:"10"`
+	CodeLength        int           `json:"code_length" split_words:"true" default:"16"`
+	MaxVerifyAttempts int           `json:"max_verify_attempts" split_words:"true" default:"5"`
+	LockoutDuration   time.Duration `json:"lockout_duration" split_words:"true" default:"15m"`
+}
+
+func (c *RecoveryCodesFactorTypeConfiguration) Validate() error {
+	if !c.EnrollEnabled && !c.VerifyEnabled {
+		return nil
+	}
+
+	var errs []error
+	if c.Count < 4 || c.Count > 16 {
+		errs = append(errs, fmt.Errorf("conf: GOTRUE_MFA_RECOVERY_CODES_COUNT must be between 4 and 16, got %d", c.Count))
+	}
+	if c.CodeLength < 13 || c.CodeLength > 32 {
+		errs = append(errs, fmt.Errorf("conf: GOTRUE_MFA_RECOVERY_CODES_CODE_LENGTH must be between 13 and 32, got %d", c.CodeLength))
+	}
+	if c.MaxVerifyAttempts < 3 || c.MaxVerifyAttempts > 15 {
+		errs = append(errs, fmt.Errorf("conf: GOTRUE_MFA_RECOVERY_CODES_MAX_VERIFY_ATTEMPTS must be between 3 and 15, got %d", c.MaxVerifyAttempts))
+	}
+	if c.LockoutDuration < time.Minute || c.LockoutDuration > 24*time.Hour {
+		errs = append(errs, fmt.Errorf("conf: GOTRUE_MFA_RECOVERY_CODES_LOCKOUT_DURATION must be between 1m and 24h, got %v", c.LockoutDuration))
+	}
+	return errors.Join(errs...)
+}
+
 // MFAConfiguration holds all the MFA related Configuration
 type MFAConfiguration struct {
-	ChallengeExpiryDuration     float64                      `json:"challenge_expiry_duration" default:"300" split_words:"true"`
-	FactorExpiryDuration        time.Duration                `json:"factor_expiry_duration" default:"300s" split_words:"true"`
-	RateLimitChallengeAndVerify float64                      `split_words:"true" default:"15"`
-	MaxEnrolledFactors          float64                      `split_words:"true" default:"10"`
-	MaxVerifiedFactors          int                          `split_words:"true" default:"10"`
-	Phone                       PhoneFactorTypeConfiguration `split_words:"true"`
-	TOTP                        TOTPFactorTypeConfiguration  `split_words:"true"`
-	WebAuthn                    MFAFactorTypeConfiguration   `split_words:"true"`
+	ChallengeExpiryDuration     float64                              `json:"challenge_expiry_duration" default:"300" split_words:"true"`
+	FactorExpiryDuration        time.Duration                        `json:"factor_expiry_duration" default:"300s" split_words:"true"`
+	RateLimitChallengeAndVerify float64                              `split_words:"true" default:"15"`
+	MaxEnrolledFactors          float64                              `split_words:"true" default:"10"`
+	MaxVerifiedFactors          int                                  `split_words:"true" default:"10"`
+	Phone                       PhoneFactorTypeConfiguration         `split_words:"true"`
+	TOTP                        TOTPFactorTypeConfiguration          `split_words:"true"`
+	WebAuthn                    MFAFactorTypeConfiguration           `split_words:"true"`
+	RecoveryCodes               RecoveryCodesFactorTypeConfiguration `split_words:"true"`
 }
 
 type WebAuthnConfiguration struct {
@@ -307,11 +348,94 @@ type AuditLogConfiguration struct {
 	DisablePostgres bool `split_words:"true" default:"false"`
 }
 
+// ProviderLinkingDomains maps a provider name to the account-linking domain it
+// belongs to. Providers mapped to the same domain link to one another (a
+// matching email lands on the same account) but stay isolated from the
+// "default" (email-linked) pool and from SSO.
+//
+// Provider names can themselves contain a colon (custom OAuth providers are
+// named "custom:<identifier>", e.g. "custom:github"), so the env format uses
+// "=" — not ":" — to separate the provider from its domain. Pairs are
+// comma-separated:
+//
+//	GOTRUE_EXPERIMENTAL_PROVIDER_LINKING_DOMAINS="custom:github=social,custom:google=social"
+type ProviderLinkingDomains map[string]string
+
+func (d *ProviderLinkingDomains) Decode(value string) error {
+	result := ProviderLinkingDomains{}
+	if value = strings.TrimSpace(value); value != "" {
+		for _, pair := range strings.Split(value, ",") {
+			kv := strings.SplitN(pair, "=", 2)
+			if len(kv) != 2 {
+				return fmt.Errorf("conf: invalid provider linking domain %q, expected format \"provider=domain\"", pair)
+			}
+			provider, domain := strings.TrimSpace(kv[0]), strings.TrimSpace(kv[1])
+			if provider == "" || domain == "" {
+				return fmt.Errorf("conf: invalid provider linking domain %q, provider and domain must be non-empty", pair)
+			}
+			result[provider] = domain
+		}
+	}
+	*d = result
+	return nil
+}
+
 type ExperimentalConfiguration struct {
+	// DEPRECATED: use ProviderLinkingDomains instead. Kept for backward
+	// compatibility; auto-migrated in ApplyDefaults into ProviderLinkingDomains as
+	// {provider: provider}.
+	//
 	// Names of providers (e.g. "google") which have their own identity
 	// linking domain, meaning that the ones listed here _will not
 	// participate_ in email similarity linking with other accounts.
 	ProvidersWithOwnLinkingDomain []string `split_words:"true"`
+
+	// ProviderLinkingDomains maps a provider name to the account-linking domain
+	// it belongs to. See the ProviderLinkingDomains type for the env format.
+	// Env: GOTRUE_EXPERIMENTAL_PROVIDER_LINKING_DOMAINS="custom:github=social,custom:google=social"
+	ProviderLinkingDomains ProviderLinkingDomains `split_words:"true"`
+
+	// CursorPaginationEnabled turns on cursor-based (keyset) pagination for the
+	// admin user list endpoint. When enabled and no `page` query param is
+	// provided, GET /admin/users serves fast, count-free cursor pages.
+	// Env: GOTRUE_EXPERIMENTAL_CURSOR_PAGINATION_ENABLED=true
+	CursorPaginationEnabled bool `split_words:"true" default:"false"`
+
+	// ScimEnabled gates the /scim/v2 router. Ships dark: no per-provider
+	// enablement yet, just a kill switch for internal verification.
+	// Env: GOTRUE_EXPERIMENTAL_SCIM_ENABLED=true
+	ScimEnabled bool `split_words:"true" default:"false"`
+
+	// CreateEmailIdentityOnPasswordSetEnabled creates the missing email provider
+	// identity for a user when a password is added to an account that didn't have
+	// one (e.g. a user who signed up with an external provider and later sets a password).
+	// Env: GOTRUE_EXPERIMENTAL_CREATE_EMAIL_IDENTITY_ON_PASSWORD_SET_ENABLED=true
+	CreateEmailIdentityOnPasswordSetEnabled bool `split_words:"true" default:"false"`
+
+	// EnableOTTAsSourceOfTruth makes the typed-OTP verification path read the
+	// challenge from the one_time_tokens table instead of the users.*_token
+	// columns. A lookup miss is rejected as an expired or invalid token; there is
+	// no fallback to the users columns.
+	// Env: GOTRUE_EXPERIMENTAL_ENABLE_OTT_AS_SOURCE_OF_TRUTH=true
+	EnableOTTAsSourceOfTruth bool `split_words:"true" default:"false"`
+
+	// OneTimeTokenExpiresAtWriteEnabled sets one_time_tokens.expires_at when a
+	// one-time token is created. Ships dark: nothing reads the column yet.
+	// Env: GOTRUE_EXPERIMENTAL_ONE_TIME_TOKEN_EXPIRES_AT_WRITE_ENABLED=true
+	OneTimeTokenExpiresAtWriteEnabled bool `split_words:"true" default:"false"`
+
+	// ClientAssertion configures signed client assertions (private_key_jwt)
+	// for custom OAuth providers.
+	// Env: GOTRUE_EXPERIMENTAL_CLIENT_ASSERTION_*
+	ClientAssertion ClientAssertionConfiguration `split_words:"true"`
+
+	// RejectUnverifiedEmailInUseEnabled refuses an external provider login with
+	// 422 email_exists, saving nothing, when the provider reports an unverified
+	// email that already belongs to another user. Without it, such a login
+	// creates a separate user with no email. The user is expected to sign in to
+	// the existing account and link the identity manually.
+	// Env: GOTRUE_EXPERIMENTAL_REJECT_UNVERIFIED_EMAIL_IN_USE_ENABLED=true
+	RejectUnverifiedEmailInUseEnabled bool `split_words:"true" default:"false"`
 }
 
 // ReloadingConfiguration holds the configuration values for runtime
@@ -595,6 +719,10 @@ type MailerConfiguration struct {
 	blockedMXRecordsVal cachedValue[map[string]bool]     `json:"-"`
 }
 
+func (c *MailerConfiguration) OtpExpAsDuration() time.Duration {
+	return time.Duration(c.OtpExp) * time.Second // #nosec G115 -- OtpExp comes from trusted config, not user input
+}
+
 func (c *MailerConfiguration) Validate() error {
 	c.serviceHeadersVal = c.buildServiceHeaders()
 	c.blockedMXRecordsVal = c.buildBlockedMXRecords()
@@ -684,8 +812,12 @@ type SmsProviderConfiguration struct {
 	Vonage       VonageProviderConfiguration       `json:"vonage"`
 }
 
+func (c *SmsProviderConfiguration) OtpExpAsDuration() time.Duration {
+	return time.Duration(c.OtpExp) * time.Second // #nosec G115 -- OtpExp comes from trusted config, not user input
+}
+
 func (c *SmsProviderConfiguration) GetTestOTP(phone string, now time.Time) (string, bool) {
-	if c.TestOTP != nil && (c.TestOTPValidUntil.Time.IsZero() || now.Before(c.TestOTPValidUntil.Time)) {
+	if c.TestOTP != nil && (c.TestOTPValidUntil.IsZero() || now.Before(c.TestOTPValidUntil.Time)) {
 		testOTP, ok := c.TestOTP[phone]
 		return testOTP, ok
 	}
@@ -1058,12 +1190,29 @@ func (config *GlobalConfiguration) ApplyDefaults() error {
 		config.JWT.SigningKey = sk
 	}
 
+	if err := config.Experimental.ClientAssertion.applyDefaults(); err != nil {
+		return err
+	}
+
 	if config.JWT.ValidMethods == nil {
 		config.JWT.ValidMethods = []string{}
 		for _, key := range config.JWT.Keys {
 			config.JWT.ValidMethods = append(config.JWT.ValidMethods, key.PublicKey.Algorithm().String())
 		}
 
+	}
+
+	// Backfill the deprecated ProvidersWithOwnLinkingDomain list into the
+	// ProviderLinkingDomains map. A provider that owned its linking domain maps
+	// to a domain named after itself (own domain == own name). Explicit
+	// ProviderLinkingDomains entries win over the legacy backfill.
+	if config.Experimental.ProviderLinkingDomains == nil {
+		config.Experimental.ProviderLinkingDomains = map[string]string{}
+	}
+	for _, p := range config.Experimental.ProvidersWithOwnLinkingDomain {
+		if _, ok := config.Experimental.ProviderLinkingDomains[p]; !ok {
+			config.Experimental.ProviderLinkingDomains[p] = p
+		}
 	}
 
 	if config.Mailer.Autoconfirm && config.Mailer.AllowUnverifiedEmailSignIns {
@@ -1090,6 +1239,10 @@ func (config *GlobalConfiguration) ApplyDefaults() error {
 		config.Mailer.OtpExp = 86400 // 1 day
 	}
 
+	if config.Mailer.OtpExp > maxOtpExp {
+		config.Mailer.OtpExp = maxOtpExp
+	}
+
 	if config.Mailer.OtpLength == 0 || config.Mailer.OtpLength < 6 || config.Mailer.OtpLength > 10 {
 		// 6-digit otp by default
 		config.Mailer.OtpLength = 6
@@ -1105,6 +1258,10 @@ func (config *GlobalConfiguration) ApplyDefaults() error {
 
 	if config.Sms.OtpExp == 0 {
 		config.Sms.OtpExp = 60
+	}
+
+	if config.Sms.OtpExp > maxOtpExp {
+		config.Sms.OtpExp = maxOtpExp
 	}
 
 	if config.Sms.OtpLength == 0 || config.Sms.OtpLength < 6 || config.Sms.OtpLength > 10 {
@@ -1234,12 +1391,18 @@ func (c *GlobalConfiguration) Validate() error {
 		&c.Sessions,
 		&c.Hook,
 		&c.JWT.Keys,
+		&c.CustomOAuth,
+		&c.MFA.RecoveryCodes,
 	}
 
 	for _, validatable := range validatables {
 		if err := validatable.Validate(); err != nil {
 			return err
 		}
+	}
+
+	if err := c.Experimental.ClientAssertion.validate(&c.JWT); err != nil {
+		return err
 	}
 
 	if c.Passkey.Enabled || c.MFA.WebAuthn.EnrollEnabled || c.MFA.WebAuthn.VerifyEnabled {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,7 +52,7 @@ func (a *API) GetExternalProviderRedirectURL(w http.ResponseWriter, r *http.Requ
 
 	inviteToken := query.Get("invite_token")
 	if inviteToken != "" {
-		_, userErr := models.FindUserByConfirmationToken(db, inviteToken)
+		_, userErr := models.FindUserByOneTimeToken(db, inviteToken, models.ConfirmationToken)
 		if userErr != nil {
 			if models.IsNotFoundError(userErr) {
 				return "", apierrors.NewNotFoundError(apierrors.ErrorCodeUserNotFound, "User identified by token not found")
@@ -70,8 +71,16 @@ func (a *API) GetExternalProviderRedirectURL(w http.ResponseWriter, r *http.Requ
 	authUrlParams := make([]oauth2.AuthCodeOption, 0)
 	query.Del("scopes")
 	query.Del("provider")
-	query.Del("code_challenge")
-	query.Del("code_challenge_method")
+	// Strip OAuth params the auth server controls so a client cannot
+	// override redirect_uri, state, code_challenge, etc. by passing them
+	// lowercase query keys for the comparison, URL.Query keeps casing
+	for key := range query {
+		lowerKey := strings.ToLower(key)
+		if lowerKey != "nonce" && slices.Contains(reservedOAuthParams, lowerKey) {
+			query.Del(key)
+		}
+	}
+
 	for key := range query {
 		if key == "workos_provider" {
 			// See https://workos.com/docs/reference/sso/authorize/get
@@ -145,7 +154,7 @@ func (a *API) handleOAuthCallback(r *http.Request) (*OAuthProviderData, error) {
 	var oAuthResponseData *OAuthProviderData
 	var err error
 	switch providerType {
-	case "twitter":
+	case TwitterProvider:
 		// future OAuth1.0 providers will use this method
 		oAuthResponseData, err = a.oAuth1Callback(ctx, providerType)
 	default:
@@ -196,7 +205,7 @@ func (a *API) internalExternalProviderCallback(w http.ResponseWriter, r *http.Re
 	inviteToken := getInviteToken(ctx)
 	if targetUser == nil && inviteToken == "" {
 		if err := a.triggerBeforeUserCreatedExternal(
-			r, db, userData, providerType); err != nil {
+			r, db, userData, providerType, emailOptional); err != nil {
 			return err
 		}
 	}
@@ -215,10 +224,11 @@ func (a *API) internalExternalProviderCallback(w http.ResponseWriter, r *http.Re
 				return terr
 			}
 		} else {
-			createdUser = true
-			if _, user, terr = a.createAccountFromExternalIdentity(tx, r, userData, providerType, emailOptional); terr != nil {
+			var decision models.AccountLinkingDecision
+			if decision, user, terr = a.createAccountFromExternalIdentity(tx, r, userData, providerType, emailOptional); terr != nil {
 				return terr
 			}
+			createdUser = decision == models.CreateAccount
 		}
 		if flowState != nil && flowState.IsPKCE() {
 			// PKCE flow: update flow state with user ID and tokens
@@ -289,6 +299,19 @@ func (a *API) internalExternalProviderCallback(w http.ResponseWriter, r *http.Re
 	return nil
 }
 
+// rejectUnverifiedEmailInUse reports whether an external login should be
+// refused with email_exists instead of creating a separate user with no email.
+// It applies only when GOTRUE_EXPERIMENTAL_REJECT_UNVERIFIED_EMAIL_IN_USE_ENABLED
+// is on and the provider's unverified email already belongs to another user.
+func rejectUnverifiedEmailInUse(config *conf.GlobalConfiguration, decision models.AccountLinkingResult, emailOptional bool) bool {
+	return config.Experimental.RejectUnverifiedEmailInUseEnabled &&
+		decision.Decision == models.CreateAccount &&
+		decision.EmailTaken &&
+		decision.LinkingDomain == "default" &&
+		!emailOptional &&
+		!config.Mailer.AllowUnverifiedEmailSignIns
+}
+
 func (a *API) createAccountFromExternalIdentity(tx *storage.Connection, r *http.Request, userData *provider.UserProvidedData, providerType string, emailOptional bool) (models.AccountLinkingDecision, *models.User, error) {
 	ctx := r.Context()
 	aud := a.requestAud(ctx, r)
@@ -322,7 +345,24 @@ func (a *API) createAccountFromExternalIdentity(tx *storage.Connection, r *http.
 			return 0, nil, terr
 		}
 
+		if terr = models.NewAuditLogEntry(config.AuditLog, r, tx, user, models.IdentityLinkAction, utilities.GetIPAddress(r), map[string]any{
+			"identity_id": identity.ID,
+			"provider":    identity.Provider,
+			"provider_id": identity.ProviderID,
+		}); terr != nil {
+			return 0, nil, terr
+		}
+
 	case models.CreateAccount:
+		if rejectUnverifiedEmailInUse(config, decision, emailOptional) {
+			// A plain error rolls back the transaction, so no emailless
+			// user is left behind.
+			return 0, nil, apierrors.NewUnprocessableEntityError(
+				apierrors.ErrorCodeEmailExists,
+				"Unverified email with %v already belongs to an existing account. Sign in to that account to link %v",
+				providerType, providerType)
+		}
+
 		if config.DisableSignup {
 			return 0, nil, apierrors.NewUnprocessableEntityError(apierrors.ErrorCodeSignupDisabled, "Signups not allowed for this instance")
 		}
@@ -343,7 +383,7 @@ func (a *API) createAccountFromExternalIdentity(tx *storage.Connection, r *http.
 		// surface change. It therefore set to true for other linking
 		// domains, not just SSO ones. This enables different linking
 		// domains to co-exist, such as when using
-		// GOTRUE_EXPERIMENTAL_PROVIDERS_WITH_OWN_LINKING_DOMAIN="provider_a,provider_b".
+		// GOTRUE_EXPERIMENTAL_PROVIDER_LINKING_DOMAINS="provider_a=social,provider_b=social".
 		isSSOUser := decision.LinkingDomain != "default"
 
 		// because params above sets no password, this method is not
@@ -389,7 +429,7 @@ func (a *API) createAccountFromExternalIdentity(tx *storage.Connection, r *http.
 		return 0, nil, apierrors.NewForbiddenError(apierrors.ErrorCodeUserBanned, "User is banned")
 	}
 
-	hasEmails := providerType != "web3" && !(emailOptional && decision.CandidateEmail.Email == "")
+	hasEmails := providerType != Web3Provider && (!emailOptional || decision.CandidateEmail.Email != "")
 
 	if hasEmails && !user.IsConfirmed() {
 		// The user may have other unconfirmed email + password
@@ -449,7 +489,7 @@ func (a *API) createAccountFromExternalIdentity(tx *storage.Connection, r *http.
 func (a *API) processInvite(r *http.Request, tx *storage.Connection, userData *provider.UserProvidedData, inviteToken, providerType string) (*models.User, error) {
 	config := a.config
 
-	user, err := models.FindUserByConfirmationToken(tx, inviteToken)
+	user, err := models.FindUserByOneTimeToken(tx, inviteToken, models.ConfirmationToken)
 	if err != nil {
 		if models.IsNotFoundError(err) {
 			return nil, apierrors.NewNotFoundError(apierrors.ErrorCodeInviteNotFound, "Invite not found")
@@ -602,79 +642,79 @@ func (a *API) Provider(ctx context.Context, name string, scopes string) (provide
 	}
 
 	switch name {
-	case "apple":
+	case AppleProvider:
 		pConfig = config.External.Apple
 		p, err = provider.NewAppleProvider(ctx, pConfig, a.oidcCache)
-	case "azure":
+	case AzureProvider:
 		pConfig = config.External.Azure
 		p, err = provider.NewAzureProvider(pConfig, scopes, a.oidcCache)
-	case "bitbucket":
+	case BitbucketProvider:
 		pConfig = config.External.Bitbucket
 		p, err = provider.NewBitbucketProvider(pConfig)
-	case "discord":
+	case DiscordProvider:
 		pConfig = config.External.Discord
 		p, err = provider.NewDiscordProvider(pConfig, scopes)
-	case "facebook":
+	case FacebookProvider:
 		pConfig = config.External.Facebook
 		p, err = provider.NewFacebookProvider(pConfig, scopes)
-	case "figma":
+	case FigmaProvider:
 		pConfig = config.External.Figma
 		p, err = provider.NewFigmaProvider(pConfig, scopes)
-	case "fly":
+	case FlyProvider:
 		pConfig = config.External.Fly
 		p, err = provider.NewFlyProvider(pConfig, scopes)
-	case "github":
+	case GitHubProvider:
 		pConfig = config.External.Github
 		p, err = provider.NewGithubProvider(pConfig, scopes)
-	case "gitlab":
+	case GitLabProvider:
 		pConfig = config.External.Gitlab
 		p, err = provider.NewGitlabProvider(pConfig, scopes)
-	case "google":
+	case GoogleProvider:
 		pConfig = config.External.Google
 		p, err = provider.NewGoogleProvider(ctx, pConfig, scopes, a.oidcCache)
-	case "kakao":
+	case KakaoProvider:
 		pConfig = config.External.Kakao
 		p, err = provider.NewKakaoProvider(pConfig, scopes)
-	case "keycloak":
+	case KeycloakProvider:
 		pConfig = config.External.Keycloak
 		p, err = provider.NewKeycloakProvider(pConfig, scopes)
-	case "linkedin":
+	case LinkedInProvider:
 		pConfig = config.External.Linkedin
 		p, err = provider.NewLinkedinProvider(pConfig, scopes)
-	case "linkedin_oidc":
+	case LinkedInOIDCProvider:
 		pConfig = config.External.LinkedinOIDC
 		p, err = provider.NewLinkedinOIDCProvider(ctx, pConfig, scopes, a.oidcCache)
-	case "notion":
+	case NotionProvider:
 		pConfig = config.External.Notion
 		p, err = provider.NewNotionProvider(pConfig)
-	case "snapchat":
+	case SnapchatProvider:
 		pConfig = config.External.Snapchat
 		p, err = provider.NewSnapchatProvider(pConfig, scopes)
-	case "spotify":
+	case SpotifyProvider:
 		pConfig = config.External.Spotify
 		p, err = provider.NewSpotifyProvider(pConfig, scopes)
-	case "slack":
+	case SlackProvider:
 		pConfig = config.External.Slack
 		p, err = provider.NewSlackProvider(pConfig, scopes)
-	case "slack_oidc":
+	case SlackOIDCProvider:
 		pConfig = config.External.SlackOIDC
 		p, err = provider.NewSlackOIDCProvider(pConfig, scopes)
-	case "twitch":
+	case TwitchProvider:
 		pConfig = config.External.Twitch
 		p, err = provider.NewTwitchProvider(pConfig, scopes)
-	case "twitter":
+	case TwitterProvider:
 		pConfig = config.External.Twitter
 		p, err = provider.NewTwitterProvider(pConfig, scopes)
-	case "x":
+	case XProvider:
 		pConfig = config.External.X
 		p, err = provider.NewXProvider(pConfig, scopes)
-	case "vercel_marketplace":
+	case VercelMarketplaceProvider:
 		pConfig = config.External.VercelMarketplace
 		p, err = provider.NewVercelMarketplaceProvider(ctx, pConfig, scopes, a.oidcCache)
-	case "workos":
+	case WorkOSProvider:
 		pConfig = config.External.WorkOS
 		p, err = provider.NewWorkOSProvider(pConfig)
-	case "zoom":
+	case ZoomProvider:
 		pConfig = config.External.Zoom
 		p, err = provider.NewZoomProvider(pConfig)
 	default:
@@ -690,7 +730,11 @@ func (a *API) loadCustomProvider(ctx context.Context, db *storage.Connection, id
 	config := a.config
 	var pConfig conf.OAuthProviderConfiguration
 
-	redirectURL := strings.TrimRight(config.API.ExternalURL, "/") + "/callback"
+	externalURL := config.API.ExternalURL
+	if config.CustomOAuth.ExternalURL != "" {
+		externalURL = config.CustomOAuth.ExternalURL
+	}
+	redirectURL := strings.TrimRight(externalURL, "/") + "/callback"
 
 	// Parse scopes (space-separated per RFC 6749)
 	var scopeList []string
@@ -715,6 +759,12 @@ func (a *API) loadCustomProvider(ctx context.Context, db *storage.Connection, id
 	// Use provider scopes if not overridden
 	if len(scopeList) == 0 {
 		scopeList = customProvider.Scopes
+	}
+
+	// Fail closed before any request goes out if the provider can't be used
+	// with private_key_jwt right now.
+	if err := checkClientAssertionAvailable(customProvider, &config.Experimental.ClientAssertion); err != nil {
+		return nil, pConfig, err
 	}
 
 	// Decrypt client secret for runtime use
@@ -743,6 +793,7 @@ func (a *API) loadCustomProvider(ctx context.Context, db *storage.Connection, id
 			customProvider.AcceptableClientIDs,
 			customProvider.AttributeMapping,
 			customProvider.AuthorizationParams,
+			customProvider.CustomClaimsAllowlist,
 		)
 
 		// Build provider configuration
@@ -776,10 +827,20 @@ func (a *API) loadCustomProvider(ctx context.Context, db *storage.Connection, id
 		customProvider.AcceptableClientIDs,
 		customProvider.AttributeMapping,
 		customProvider.AuthorizationParams,
+		customProvider.CustomClaimsAllowlist,
 		a.oidcCache,
 	)
 	if err != nil {
 		return nil, pConfig, fmt.Errorf("error creating OIDC provider: %w", err)
+	}
+
+	if customProvider.ClientAuthMethod == models.ClientAuthMethodPrivateKeyJWT {
+		p.UseClientAssertion(
+			a.clientAssertionCache,
+			&config.Experimental.ClientAssertion,
+			clientAssertionRequestFor(customProvider),
+			identifier,
+		)
 	}
 
 	// Build provider configuration
@@ -793,6 +854,37 @@ func (a *API) loadCustomProvider(ctx context.Context, db *storage.Connection, id
 	}
 
 	return p, pConfig, nil
+}
+
+// checkClientAssertionAvailable returns an error if customProvider uses
+// private_key_jwt but client assertions are disabled, no signing key is
+// configured, or the provider isn't OIDC.
+func checkClientAssertionAvailable(customProvider *models.CustomOAuthProvider, assertionConfig *conf.ClientAssertionConfiguration) error {
+	if customProvider.ClientAuthMethod != models.ClientAuthMethodPrivateKeyJWT {
+		return nil
+	}
+	if !assertionConfig.Enabled || assertionConfig.SigningKey == nil {
+		return fmt.Errorf("custom provider %s uses private_key_jwt, but client assertions are not enabled", customProvider.Identifier)
+	}
+	if !customProvider.IsOIDC() || customProvider.Issuer == nil {
+		return fmt.Errorf("custom provider %s uses private_key_jwt, which requires an OIDC provider with an issuer", customProvider.Identifier)
+	}
+	return nil
+}
+
+// clientAssertionRequestFor returns the assertion request for a
+// private_key_jwt provider. The audience is the configured override, or the
+// provider's issuer.
+func clientAssertionRequestFor(customProvider *models.CustomOAuthProvider) provider.ClientAssertionRequest {
+	audience := *customProvider.Issuer
+	if customProvider.ClientAssertionAudience != nil && *customProvider.ClientAssertionAudience != "" {
+		audience = *customProvider.ClientAssertionAudience
+	}
+	return provider.ClientAssertionRequest{
+		ProviderID: customProvider.ID.String(),
+		ClientID:   customProvider.ClientID,
+		Audience:   audience,
+	}
 }
 
 func redirectErrors(handler apiHandler, w http.ResponseWriter, r *http.Request, u *url.URL) {
@@ -830,6 +922,10 @@ func getErrorQueryString(err error, errorID string, log logrus.FieldLogger, q ur
 		} else if e.ErrorCode == apierrors.ErrorCodeUserBanned {
 			q.Set("error", "access_denied")
 		} else if e.ErrorCode == apierrors.ErrorCodeProviderEmailNeedsVerification {
+			q.Set("error", "access_denied")
+		} else if e.ErrorCode == apierrors.ErrorCodeEmailExists && e.HTTPStatus == http.StatusUnprocessableEntity {
+			// only the 422 from rejectUnverifiedEmailInUse; identity
+			// linking returns email_exists as a 400 (invalid_request)
 			q.Set("error", "access_denied")
 		} else if str, ok := oauthErrorMap[e.HTTPStatus]; ok {
 			q.Set("error", str)

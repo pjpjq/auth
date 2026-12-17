@@ -2,10 +2,16 @@ package api
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gofrs/uuid"
 	jwt "github.com/golang-jwt/jwt/v5"
@@ -15,6 +21,8 @@ import (
 	"github.com/supabase/auth/internal/api/apierrors"
 	"github.com/supabase/auth/internal/conf"
 	"github.com/supabase/auth/internal/models"
+	"github.com/supabase/auth/internal/storage"
+	"github.com/supabase/auth/internal/tokens"
 )
 
 type AuthTestSuite struct {
@@ -87,6 +95,9 @@ func TestExtractBearerTokenCaseInsensitive(t *testing.T) {
 }
 
 func (ts *AuthTestSuite) TestParseJWTClaims() {
+	originalJWT := ts.Config.JWT
+	defer func() { ts.Config.JWT = originalJWT }()
+
 	cases := []struct {
 		desc string
 		key  map[string]interface{}
@@ -119,7 +130,7 @@ func (ts *AuthTestSuite) TestParseJWTClaims() {
 			},
 		},
 		{
-			desc: "EC key",
+			desc: "ECDSA P-256 key",
 			key: map[string]interface{}{
 				"kty":     "EC",
 				"x":       "5wsOh-DrNPpm9KkuydtgGs_cv3oNvtR9OdXywt12aS4",
@@ -129,6 +140,32 @@ func (ts *AuthTestSuite) TestParseJWTClaims() {
 				"kid":     "10646a77-f470-44a8-8400-2f988d9c9c1a",
 				"key_ops": []string{"sign", "verify"},
 				"alg":     "ES256",
+			},
+		},
+		{
+			desc: "ECDSA P-384 key",
+			key: map[string]interface{}{
+				"kty":     "EC",
+				"x":       "S5qOb5uzvj4lPn1zkJ4_bYQhL-8aCyShyplqUBLpWgvd3gpHFStrDDGM59-Na2ax",
+				"y":       "Dx0pEPNztqZYrnVTaQr6-3qBU0rNrKH74TBFyrHaQs4wot65JcX4PrV0ju-aU4rn",
+				"crv":     "P-384",
+				"d":       "qBThb16BeoYIZu37X4nqANtrdu0Hv9nYvZ2XZJuOgpfyqP1Oq73GffZcWoDn5U8b",
+				"kid":     "92d74b87-076e-4d23-a8fd-b1c86a9632a2",
+				"key_ops": []string{"sign", "verify"},
+				"alg":     "ES384",
+			},
+		},
+		{
+			desc: "ECDSA P-521 key",
+			key: map[string]interface{}{
+				"kty":     "EC",
+				"x":       "AT2BsGMa6kk8F2L4TJDukVCo5mu27OcHVfVsjyuiM1ebs_31ca8H6fAyLl1Y1cc3a9_qCOjqf-6OWjeo_VsrCWU6",
+				"y":       "ANls1l3Tx_JbR1tRN84_Swa2bKu55dFdkOgSFMFHZQKD2bnK2b_73fg1Fy6_bcqh7PFznBkkKWznH-kyDcPvJnHs",
+				"crv":     "P-521",
+				"d":       "ASLw9D88U-VKRyf0fncfBC8u-bvlb28ZiLawCGWWbn0iWjvUQt6uUO2HPN5oaaiAOFTSKBaX4isc1uWxVzbAAT4k",
+				"kid":     "20bec8ad-72e8-4293-947f-faf10328e932",
+				"key_ops": []string{"sign", "verify"},
+				"alg":     "ES512",
 			},
 		},
 		{
@@ -311,4 +348,370 @@ func (ts *AuthTestSuite) TestMaybeLoadUserOrSession() {
 			require.Equal(ts.T(), c.ExpectedSession, getSession(ctx))
 		})
 	}
+}
+
+// TestRequireAuthenticationBannedUser verifies that a banned user holding a
+// still-valid access token is rejected by requireAuthentication, while
+// non-banned users and users whose ban has expired are allowed through.
+func (ts *AuthTestSuite) TestRequireAuthenticationBannedUser() {
+	u, err := models.FindUserByEmailAndAudience(ts.API.db, "test@example.com", ts.Config.JWT.Aud)
+	require.NoError(ts.T(), err)
+
+	newAuthedRequest := func() *http.Request {
+		claims := &AccessTokenClaims{
+			RegisteredClaims: jwt.RegisteredClaims{
+				Subject: u.ID.String(),
+			},
+			Role: "authenticated",
+		}
+		userJwt, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(ts.Config.JWT.Secret))
+		require.NoError(ts.T(), err)
+
+		req := httptest.NewRequest(http.MethodGet, "http://localhost", nil)
+		req.Header.Set("Authorization", "Bearer "+userJwt)
+		return req
+	}
+
+	ts.Run("Banned user is rejected", func() {
+		require.NoError(ts.T(), u.Ban(ts.API.db, time.Hour))
+
+		_, err := ts.API.requireAuthentication(httptest.NewRecorder(), newAuthedRequest())
+		require.Error(ts.T(), err)
+		require.Equal(ts.T(),
+			apierrors.NewForbiddenError(apierrors.ErrorCodeUserBanned, "User is banned").Error(),
+			err.Error())
+	})
+
+	ts.Run("Expired ban is allowed", func() {
+		pastBan := time.Now().Add(-time.Hour)
+		u.BannedUntil = &pastBan
+		require.NoError(ts.T(), ts.API.db.UpdateOnly(u, "banned_until"))
+
+		ctx, err := ts.API.requireAuthentication(httptest.NewRecorder(), newAuthedRequest())
+		require.NoError(ts.T(), err)
+		require.NotNil(ts.T(), getUser(ctx))
+	})
+
+	ts.Run("Non-banned user is allowed", func() {
+		require.NoError(ts.T(), u.Ban(ts.API.db, 0))
+
+		ctx, err := ts.API.requireAuthentication(httptest.NewRecorder(), newAuthedRequest())
+		require.NoError(ts.T(), err)
+		require.NotNil(ts.T(), getUser(ctx))
+	})
+}
+
+func (ts *AuthTestSuite) TestRequireAuthenticationOAuthClientSession() {
+	u, err := models.FindUserByEmailAndAudience(ts.API.db, "test@example.com", ts.Config.JWT.Aud)
+	require.NoError(ts.T(), err)
+
+	client := &models.OAuthServerClient{
+		ID:               uuid.Must(uuid.NewV4()),
+		RegistrationType: "dynamic",
+		ClientType:       models.OAuthServerClientTypePublic,
+		RedirectURIs:     "https://example.com/callback",
+		GrantTypes:       "authorization_code,refresh_token",
+	}
+	require.NoError(ts.T(), models.CreateOAuthServerClient(ts.API.db, client))
+
+	newSession := func(oauthClientID *uuid.UUID) *models.Session {
+		s, err := models.NewSession(u.ID, nil)
+		require.NoError(ts.T(), err)
+		s.OAuthClientID = oauthClientID
+		require.NoError(ts.T(), ts.API.db.Create(s))
+		return s
+	}
+
+	newAuthedRequest := func(s *models.Session) *http.Request {
+		claims := &AccessTokenClaims{
+			RegisteredClaims: jwt.RegisteredClaims{
+				Subject: u.ID.String(),
+			},
+			Role:      "authenticated",
+			SessionId: s.ID.String(),
+		}
+		userJwt, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(ts.Config.JWT.Secret))
+		require.NoError(ts.T(), err)
+
+		req := httptest.NewRequest(http.MethodGet, "http://localhost", nil)
+		req.Header.Set("Authorization", "Bearer "+userJwt)
+		return req
+	}
+
+	oauthSession := newSession(&client.ID)
+	regularSession := newSession(nil)
+
+	ts.Run("OAuth client token is rejected", func() {
+		_, err := ts.API.requireAuthentication(httptest.NewRecorder(), newAuthedRequest(oauthSession))
+		require.Error(ts.T(), err)
+		httpErr, ok := err.(*HTTPError)
+		require.True(ts.T(), ok)
+		require.Equal(ts.T(), http.StatusForbidden, httpErr.HTTPStatus)
+		require.Equal(ts.T(), apierrors.ErrorCodeNoAuthorization, httpErr.ErrorCode)
+	})
+
+	ts.Run("OAuth client token is allowed on OAuth client endpoints", func() {
+		ctx, err := ts.API.requireAuthenticationAllowOAuthClient(httptest.NewRecorder(), newAuthedRequest(oauthSession))
+		require.NoError(ts.T(), err)
+		require.Equal(ts.T(), oauthSession.ID, getSession(ctx).ID)
+	})
+
+	ts.Run("Regular session token is allowed", func() {
+		ctx, err := ts.API.requireAuthentication(httptest.NewRecorder(), newAuthedRequest(regularSession))
+		require.NoError(ts.T(), err)
+		require.Equal(ts.T(), regularSession.ID, getSession(ctx).ID)
+
+		ctx, err = ts.API.requireAuthenticationAllowOAuthClient(httptest.NewRecorder(), newAuthedRequest(regularSession))
+		require.NoError(ts.T(), err)
+		require.Equal(ts.T(), regularSession.ID, getSession(ctx).ID)
+	})
+}
+
+// TestOAuthClientTokenRouteAccess checks the router wiring: access tokens issued
+// to OAuth clients must only be accepted on endpoints intended for OAuth clients.
+func TestOAuthClientTokenRouteAccess(t *testing.T) {
+	api, config, err := setupAPIForTestWithCallback(func(config *conf.GlobalConfiguration, _ *storage.Connection) {
+		if config != nil {
+			config.OAuthServer.Enabled = true
+		}
+	})
+	require.NoError(t, err)
+	defer api.db.Close()
+
+	require.NoError(t, models.TruncateAll(api.db))
+
+	u, err := models.NewUser("", "oauth-route@example.com", "password", config.JWT.Aud, nil)
+	require.NoError(t, err)
+	require.NoError(t, api.db.Create(u))
+
+	client := &models.OAuthServerClient{
+		ID:               uuid.Must(uuid.NewV4()),
+		RegistrationType: "dynamic",
+		ClientType:       models.OAuthServerClientTypePublic,
+		RedirectURIs:     "https://example.com/callback",
+		GrantTypes:       "authorization_code,refresh_token",
+	}
+	require.NoError(t, models.CreateOAuthServerClient(api.db, client))
+
+	newToken := func(oauthClientID *uuid.UUID, role string) string {
+		s, err := models.NewSession(u.ID, nil)
+		require.NoError(t, err)
+		s.OAuthClientID = oauthClientID
+		require.NoError(t, api.db.Create(s))
+
+		claims := &AccessTokenClaims{
+			RegisteredClaims: jwt.RegisteredClaims{
+				Subject:   u.ID.String(),
+				Audience:  jwt.ClaimStrings{config.JWT.Aud},
+				ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			},
+			Role:      role,
+			SessionId: s.ID.String(),
+		}
+		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(config.JWT.Secret))
+		require.NoError(t, err)
+		return token
+	}
+
+	oauthToken := newToken(&client.ID, "authenticated")
+	oauthAdminToken := newToken(&client.ID, "service_role")
+	regularToken := newToken(nil, "authenticated")
+	regularAdminToken := newToken(nil, "service_role")
+
+	do := func(method, path, token, body string) *httptest.ResponseRecorder {
+		var reqBody io.Reader
+		if body != "" {
+			reqBody = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, "http://localhost"+path, reqBody)
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		api.handler.ServeHTTP(w, req)
+		return w
+	}
+	get := func(path, token string) *httptest.ResponseRecorder {
+		return do(http.MethodGet, path, token, "")
+	}
+
+	t.Run("OAuth client token rejected", func(t *testing.T) {
+		for _, c := range []struct{ method, path, token, body string }{
+			{http.MethodPut, "/user", oauthToken, `{"data":{"foo":"bar"}}`},
+			{http.MethodGet, "/user/oauth/grants", oauthToken, ""},
+			{http.MethodDelete, "/user/oauth/grants?client_id=" + client.ID.String(), oauthToken, ""},
+			{http.MethodGet, "/user/identities/authorize?provider=google", oauthToken, ""},
+			{http.MethodPost, "/logout", oauthToken, ""},
+			{http.MethodGet, "/reauthenticate", oauthToken, ""},
+			{http.MethodPost, "/factors", oauthToken, `{"factor_type":"totp"}`},
+			{http.MethodGet, "/admin/users", oauthAdminToken, ""},
+		} {
+			w := do(c.method, c.path, c.token, c.body)
+			require.Equal(t, http.StatusForbidden, w.Code, "%s %s: %s", c.method, c.path, w.Body.String())
+			require.Contains(t, w.Body.String(), "OAuth client access tokens are not allowed", "%s %s", c.method, c.path)
+		}
+	})
+
+	// GET /user is allowed for OAuth client tokens only temporarily, to avoid
+	// breaking existing projects. Expect this to become a 403 once /user is
+	// closed to OAuth client tokens entirely.
+	t.Run("OAuth client token allowed on read-only endpoints", func(t *testing.T) {
+		for _, path := range []string{"/oauth/userinfo", "/user"} {
+			w := get(path, oauthToken)
+			require.Equal(t, http.StatusOK, w.Code, "%s: %s", path, w.Body.String())
+		}
+	})
+
+	t.Run("OAuth client token cannot modify the user", func(t *testing.T) {
+		w := do(http.MethodPut, "/user", oauthToken, `{"data":{"foo":"bar"}}`)
+		require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+
+		reloaded, err := models.FindUserByID(api.db, u.ID)
+		require.NoError(t, err)
+		require.NotContains(t, reloaded.UserMetaData, "foo")
+	})
+
+	t.Run("Regular token allowed", func(t *testing.T) {
+		for _, c := range []struct{ path, token string }{
+			{"/user", regularToken},
+			{"/oauth/userinfo", regularToken},
+			{"/admin/users", regularAdminToken},
+		} {
+			w := get(c.path, c.token)
+			require.Equal(t, http.StatusOK, w.Code, "%s: %s", c.path, w.Body.String())
+		}
+	})
+}
+
+// TestOAuthClientTokenWithoutSession checks that tokens naming an OAuth client
+// must reference a session, while first-party tokens without one are accepted.
+func TestOAuthClientTokenWithoutSession(t *testing.T) {
+	// ID tokens need an asymmetric signing key; HS256 is kept for the other tokens.
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	privKey, err := jwk.FromRaw(ecKey)
+	require.NoError(t, err)
+	require.NoError(t, privKey.Set(jwk.KeyIDKey, uuid.Must(uuid.NewV4()).String()))
+	require.NoError(t, privKey.Set(jwk.AlgorithmKey, "ES256"))
+	require.NoError(t, privKey.Set(jwk.KeyOpsKey, jwk.KeyOperationList{jwk.KeyOpSign, jwk.KeyOpVerify}))
+	pubKey, err := privKey.PublicKey()
+	require.NoError(t, err)
+
+	api, config, err := setupAPIForTestWithCallback(func(config *conf.GlobalConfiguration, _ *storage.Connection) {
+		if config != nil {
+			config.OAuthServer.Enabled = true
+			config.JWT.Keys = conf.JwtKeysDecoder{privKey.KeyID(): conf.JwkInfo{
+				PublicKey:  pubKey,
+				PrivateKey: privKey,
+			}}
+			config.JWT.ValidMethods = nil
+			require.NoError(t, config.ApplyDefaults())
+			config.JWT.ValidMethods = append(config.JWT.ValidMethods, jwt.SigningMethodHS256.Name)
+		}
+	})
+	require.NoError(t, err)
+	defer api.db.Close()
+
+	require.NoError(t, models.TruncateAll(api.db))
+
+	newUser := func(email string) *models.User {
+		u, err := models.NewUser("", email, "password", config.JWT.Aud, nil)
+		require.NoError(t, err)
+		require.NoError(t, api.db.Create(u))
+		return u
+	}
+
+	client := &models.OAuthServerClient{
+		ID:               uuid.Must(uuid.NewV4()),
+		RegistrationType: "dynamic",
+		ClientType:       models.OAuthServerClientTypePublic,
+		RedirectURIs:     "https://example.com/callback",
+		GrantTypes:       "authorization_code,refresh_token",
+	}
+	require.NoError(t, models.CreateOAuthServerClient(api.db, client))
+
+	sign := func(claims jwt.Claims) string {
+		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(config.JWT.Secret))
+		require.NoError(t, err)
+		return token
+	}
+
+	do := func(method, path, token, body string) *httptest.ResponseRecorder {
+		var reqBody io.Reader
+		if body != "" {
+			reqBody = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, "http://localhost"+path, reqBody)
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		api.handler.ServeHTTP(w, req)
+		return w
+	}
+
+	t.Run("OAuth client token without session rejected", func(t *testing.T) {
+		u := newUser("oauth-no-session@example.com")
+
+		idToken, err := api.tokenService.GenerateIDToken(context.Background(), tokens.GenerateIDTokenParams{
+			User:     u,
+			ClientID: client.ID,
+			Scopes:   []string{"openid"},
+		})
+		require.NoError(t, err)
+
+		sessionlessOAuthToken := sign(&AccessTokenClaims{
+			RegisteredClaims: jwt.RegisteredClaims{
+				Subject:   u.ID.String(),
+				Audience:  jwt.ClaimStrings{config.JWT.Aud},
+				ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			},
+			Role:     "authenticated",
+			ClientID: client.ID.String(),
+		})
+
+		before, err := models.FindUserByID(api.db, u.ID)
+		require.NoError(t, err)
+
+		for name, token := range map[string]string{"ID token": idToken, "sessionless OAuth token": sessionlessOAuthToken} {
+			for _, c := range []struct{ method, path, body string }{
+				{http.MethodPut, "/user", `{"password":"new-password"}`},
+				{http.MethodGet, "/user", ""},
+				{http.MethodGet, "/oauth/userinfo", ""},
+				{http.MethodGet, "/user/oauth/grants", ""},
+				{http.MethodPost, "/factors", `{"factor_type":"totp"}`},
+				{http.MethodPost, "/logout", ""},
+			} {
+				w := do(c.method, c.path, token, c.body)
+				require.Equal(t, http.StatusForbidden, w.Code, "%s %s %s: %s", name, c.method, c.path, w.Body.String())
+				require.Contains(t, w.Body.String(), "OAuth client tokens must reference a session", "%s %s %s", name, c.method, c.path)
+			}
+		}
+
+		after, err := models.FindUserByID(api.db, u.ID)
+		require.NoError(t, err)
+		require.Equal(t, before.EncryptedPassword, after.EncryptedPassword)
+	})
+
+	t.Run("First-party token without session allowed", func(t *testing.T) {
+		// Separate user: logout without a session signs out all sessions.
+		u := newUser("first-party-no-session@example.com")
+
+		token := sign(&AccessTokenClaims{
+			RegisteredClaims: jwt.RegisteredClaims{
+				Subject:   u.ID.String(),
+				Audience:  jwt.ClaimStrings{config.JWT.Aud},
+				ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			},
+			Role: "authenticated",
+		})
+
+		w := do(http.MethodGet, "/user", token, "")
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		w = do(http.MethodPost, "/logout", token, "")
+		require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+	})
 }

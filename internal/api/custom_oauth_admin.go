@@ -10,6 +10,7 @@ import (
 	popslices "github.com/gobuffalo/pop/v6/slices"
 	"github.com/gofrs/uuid"
 	"github.com/supabase/auth/internal/api/apierrors"
+	"github.com/supabase/auth/internal/conf"
 	"github.com/supabase/auth/internal/models"
 	"github.com/supabase/auth/internal/observability"
 	"github.com/supabase/auth/internal/storage"
@@ -53,9 +54,20 @@ type AdminCustomOAuthProviderParams struct {
 	Scopes              []string               `json:"scopes"`
 	PKCEEnabled         *bool                  `json:"pkce_enabled,omitempty"`
 	AttributeMapping    map[string]interface{} `json:"attribute_mapping,omitempty"`
-	AuthorizationParams map[string]interface{} `json:"authorization_params,omitempty"`
-	Enabled             *bool                  `json:"enabled,omitempty"`
-	EmailOptional       *bool                  `json:"email_optional,omitempty"`
+	// CustomClaimsAllowlist lists raw IdP claim keys to copy verbatim into custom_claims.
+	CustomClaimsAllowlist []string               `json:"custom_claims_allowlist,omitempty"`
+	AuthorizationParams   map[string]interface{} `json:"authorization_params,omitempty"`
+	Enabled               *bool                  `json:"enabled,omitempty"`
+	EmailOptional         *bool                  `json:"email_optional,omitempty"`
+
+	// ClientAuthMethod is how the server authenticates to the token endpoint:
+	// "client_secret" or "private_key_jwt". It defaults to "client_secret" on
+	// create; on update, omitting it keeps the current method.
+	ClientAuthMethod string `json:"client_auth_method,omitempty"`
+	// ClientAssertionAudience sets the aud claim of client assertions, which
+	// otherwise is the provider's issuer. On update, omitting it keeps the
+	// current value and an empty string removes the override.
+	ClientAssertionAudience *string `json:"client_assertion_audience,omitempty"`
 
 	// OIDC-specific fields
 	Issuer         string  `json:"issuer,omitempty"`
@@ -160,6 +172,11 @@ func (a *API) adminCustomOAuthProviderCreate(w http.ResponseWriter, r *http.Requ
 		return err
 	}
 
+	clientAuthMethod, err := validateClientAuthParams(params, providerType, nil, &config.Experimental.ClientAssertion)
+	if err != nil {
+		return err
+	}
+
 	// Validate authorization params (no reserved OAuth parameters)
 	if err := validateAuthorizationParams(params.AuthorizationParams); err != nil {
 		return err
@@ -167,6 +184,11 @@ func (a *API) adminCustomOAuthProviderCreate(w http.ResponseWriter, r *http.Requ
 
 	// Validate attribute mapping (no protected system fields)
 	if err := validateAttributeMapping(params.AttributeMapping); err != nil {
+		return err
+	}
+
+	// Validate custom claims allowlist (non-empty source keys)
+	if err := validateCustomClaimsAllowlist(params.CustomClaimsAllowlist); err != nil {
 		return err
 	}
 
@@ -203,21 +225,24 @@ func (a *API) adminCustomOAuthProviderCreate(w http.ResponseWriter, r *http.Requ
 
 	// Create provider model
 	provider := buildProviderFromParams(params, providerType)
+	applyClientAuthParams(provider, params, clientAuthMethod)
 
 	// For OIDC providers, fetch and validate the discovery document before persisting.
 	// This catches misconfigurations (bad issuer URL, missing endpoints) at admin time
 	// rather than failing silently at user login time.
 	if providerType == models.ProviderTypeOIDC {
-		discovery, err := fetchAndValidateDiscovery(ctx, provider.GetDiscoveryURL(), params.Issuer)
+		discovery, err := fetchOIDCDiscovery(ctx, provider.GetDiscoveryURL(), params.Issuer)
 		if err != nil {
 			return err
 		}
 		provider.SetDiscoveryCache(discovery)
 	}
 
-	// Encrypt and store client secret
-	if err := provider.SetClientSecret(params.ClientSecret, config.Security.DBEncryption); err != nil {
-		return apierrors.NewInternalServerError("Error encrypting custom OAuth provider client secret").WithInternalError(err)
+	// Encrypt and store client secret. private_key_jwt providers have none.
+	if clientAuthMethod == models.ClientAuthMethodClientSecret {
+		if err := provider.SetClientSecret(params.ClientSecret, config.Security.DBEncryption); err != nil {
+			return apierrors.NewInternalServerError("Error encrypting custom OAuth provider client secret").WithInternalError(err)
+		}
 	}
 
 	// Create in database
@@ -278,6 +303,13 @@ func (a *API) adminCustomOAuthProviderUpdate(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
+	// Validate custom claims allowlist if provided
+	if params.CustomClaimsAllowlist != nil {
+		if err := validateCustomClaimsAllowlist(params.CustomClaimsAllowlist); err != nil {
+			return err
+		}
+	}
+
 	// Read the existing provider outside the write transaction so the
 	// network call (discovery fetch) doesn't hold a transaction open.
 	provider, err := models.FindCustomOAuthProviderByIdentifier(db, identifier)
@@ -295,15 +327,21 @@ func (a *API) adminCustomOAuthProviderUpdate(w http.ResponseWriter, r *http.Requ
 		oldIssuer = *provider.Issuer
 	}
 
+	clientAuthMethod, err := validateClientAuthParams(params, provider.ProviderType, provider, &config.Experimental.ClientAssertion)
+	if err != nil {
+		return err
+	}
+
 	// Update provider with new non-secret values
 	if err := updateProviderFromParams(provider, params); err != nil {
 		return err
 	}
+	applyClientAuthParams(provider, params, clientAuthMethod)
 
 	// For OIDC providers, re-validate discovery when the issuer or discovery URL changes.
 	// This network call happens outside the transaction to avoid holding it open.
 	if provider.IsOIDC() && (params.Issuer != "" || params.DiscoveryURL != nil) {
-		discovery, err := fetchAndValidateDiscovery(ctx, provider.GetDiscoveryURL(), *provider.Issuer)
+		discovery, err := fetchOIDCDiscovery(ctx, provider.GetDiscoveryURL(), *provider.Issuer)
 		if err != nil {
 			return err
 		}
@@ -417,16 +455,13 @@ func validateProviderParams(params *AdminCustomOAuthProviderParams, providerType
 	if params.ClientID == "" {
 		return apierrors.NewBadRequestError(apierrors.ErrorCodeValidationFailed, "client_id is required")
 	}
-	if params.ClientSecret == "" {
-		return apierrors.NewBadRequestError(apierrors.ErrorCodeValidationFailed, "client_secret is required")
-	}
-
 	// Type-specific validations
-	if providerType == models.ProviderTypeOIDC {
+	switch providerType {
+	case models.ProviderTypeOIDC:
 		if params.Issuer == "" {
 			return apierrors.NewBadRequestError(apierrors.ErrorCodeValidationFailed, "issuer is required for OIDC providers")
 		}
-	} else if providerType == models.ProviderTypeOAuth2 {
+	case models.ProviderTypeOAuth2:
 		if params.AuthorizationURL == "" {
 			return apierrors.NewBadRequestError(apierrors.ErrorCodeValidationFailed, "authorization_url is required for OAuth2 providers")
 		}
@@ -441,16 +476,108 @@ func validateProviderParams(params *AdminCustomOAuthProviderParams, providerType
 	return nil
 }
 
+// validateClientAuthParams validates the client authentication params of a
+// create (existing is nil) or update request and returns the method the
+// provider will use. private_key_jwt is only allowed while client assertions
+// are enabled and a signing key is configured.
+func validateClientAuthParams(
+	params *AdminCustomOAuthProviderParams,
+	providerType models.ProviderType,
+	existing *models.CustomOAuthProvider,
+	assertionConfig *conf.ClientAssertionConfiguration,
+) (models.ClientAuthMethod, error) {
+	method := models.ClientAuthMethod(params.ClientAuthMethod)
+	switch {
+	case method == "" && existing != nil:
+		method = existing.ClientAuthMethod
+	case method == "":
+		method = models.ClientAuthMethodClientSecret
+	case method != models.ClientAuthMethodClientSecret && method != models.ClientAuthMethodPrivateKeyJWT:
+		return "", apierrors.NewBadRequestError(
+			apierrors.ErrorCodeValidationFailed,
+			"client_auth_method must be either 'client_secret' or 'private_key_jwt'",
+		)
+	}
+
+	assertionsAvailable := assertionConfig.Enabled && assertionConfig.SigningKey != nil
+	if !assertionsAvailable &&
+		(params.ClientAuthMethod == string(models.ClientAuthMethodPrivateKeyJWT) || params.ClientAssertionAudience != nil) {
+		return "", apierrors.NewBadRequestError(
+			apierrors.ErrorCodeValidationFailed,
+			"private_key_jwt client authentication is not enabled",
+		)
+	}
+
+	switch method {
+	case models.ClientAuthMethodClientSecret:
+		if params.ClientAssertionAudience != nil && *params.ClientAssertionAudience != "" {
+			return "", apierrors.NewBadRequestError(
+				apierrors.ErrorCodeValidationFailed,
+				"client_assertion_audience is only supported with client_auth_method 'private_key_jwt'",
+			)
+		}
+		// required on create and when switching from private_key_jwt
+		hasSecret := existing != nil && existing.ClientAuthMethod == models.ClientAuthMethodClientSecret
+		if !hasSecret && params.ClientSecret == "" {
+			return "", apierrors.NewBadRequestError(apierrors.ErrorCodeValidationFailed, "client_secret is required")
+		}
+
+	case models.ClientAuthMethodPrivateKeyJWT:
+		if params.ClientSecret != "" {
+			return "", apierrors.NewBadRequestError(
+				apierrors.ErrorCodeValidationFailed,
+				"client_secret must not be set when client_auth_method is 'private_key_jwt'",
+			)
+		}
+		if providerType != models.ProviderTypeOIDC {
+			return "", apierrors.NewBadRequestError(
+				apierrors.ErrorCodeValidationFailed,
+				"client_auth_method 'private_key_jwt' is only supported for OIDC providers",
+			)
+		}
+		if params.ClientAssertionAudience != nil && len(*params.ClientAssertionAudience) > 2048 {
+			return "", apierrors.NewBadRequestError(
+				apierrors.ErrorCodeValidationFailed,
+				"client_assertion_audience must be at most 2048 characters",
+			)
+		}
+	}
+
+	return method, nil
+}
+
+// applyClientAuthParams sets the client auth method on provider and clears the
+// fields of the other method. The client secret itself is set by the caller.
+func applyClientAuthParams(provider *models.CustomOAuthProvider, params *AdminCustomOAuthProviderParams, method models.ClientAuthMethod) {
+	provider.ClientAuthMethod = method
+
+	switch method {
+	case models.ClientAuthMethodClientSecret:
+		provider.ClientAssertionAudience = nil
+
+	case models.ClientAuthMethodPrivateKeyJWT:
+		provider.ClientSecret = ""
+		if params.ClientAssertionAudience != nil {
+			if audience := *params.ClientAssertionAudience; audience != "" {
+				provider.ClientAssertionAudience = &audience
+			} else {
+				provider.ClientAssertionAudience = nil
+			}
+		}
+	}
+}
+
 // validateProviderURLs validates URLs with SSRF protection
 func validateProviderURLs(params *AdminCustomOAuthProviderParams, providerType models.ProviderType) error {
 	var urls []string
 
-	if providerType == models.ProviderTypeOIDC {
+	switch providerType {
+	case models.ProviderTypeOIDC:
 		urls = append(urls, params.Issuer)
 		if params.DiscoveryURL != nil && *params.DiscoveryURL != "" {
 			urls = append(urls, *params.DiscoveryURL)
 		}
-	} else if providerType == models.ProviderTypeOAuth2 {
+	case models.ProviderTypeOAuth2:
 		urls = []string{
 			params.AuthorizationURL,
 			params.TokenURL,
@@ -477,18 +604,19 @@ func buildProviderFromParams(params *AdminCustomOAuthProviderParams, providerTyp
 	// Generate ID upfront so it's available for client secret encryption (used as AAD)
 	id, _ := uuid.NewV4()
 	provider := &models.CustomOAuthProvider{
-		ID:                  id,
-		ProviderType:        providerType,
-		Identifier:          params.Identifier,
-		Name:                params.Name,
-		ClientID:            params.ClientID,
-		AcceptableClientIDs: popslices.String(params.AcceptableClientIDs),
-		Scopes:              popslices.String(params.Scopes),
-		PKCEEnabled:         getBoolOrDefault(params.PKCEEnabled, true),
-		AttributeMapping:    popslices.Map(params.AttributeMapping),
-		AuthorizationParams: popslices.Map(params.AuthorizationParams),
-		Enabled:             getBoolOrDefault(params.Enabled, true),
-		EmailOptional:       getBoolOrDefault(params.EmailOptional, false),
+		ID:                    id,
+		ProviderType:          providerType,
+		Identifier:            params.Identifier,
+		Name:                  params.Name,
+		ClientID:              params.ClientID,
+		AcceptableClientIDs:   popslices.String(params.AcceptableClientIDs),
+		Scopes:                popslices.String(params.Scopes),
+		PKCEEnabled:           getBoolOrDefault(params.PKCEEnabled, true),
+		AttributeMapping:      popslices.Map(params.AttributeMapping),
+		CustomClaimsAllowlist: popslices.String(params.CustomClaimsAllowlist),
+		AuthorizationParams:   popslices.Map(params.AuthorizationParams),
+		Enabled:               getBoolOrDefault(params.Enabled, true),
+		EmailOptional:         getBoolOrDefault(params.EmailOptional, false),
 	}
 
 	// Set type-specific fields
@@ -560,6 +688,9 @@ func updateProviderFromParams(provider *models.CustomOAuthProvider, params *Admi
 	if params.AttributeMapping != nil {
 		provider.AttributeMapping = popslices.Map(params.AttributeMapping)
 	}
+	if params.CustomClaimsAllowlist != nil {
+		provider.CustomClaimsAllowlist = popslices.String(params.CustomClaimsAllowlist)
+	}
 	if params.AuthorizationParams != nil {
 		provider.AuthorizationParams = popslices.Map(params.AuthorizationParams)
 	}
@@ -625,28 +756,32 @@ func getBoolOrDefault(value *bool, defaultValue bool) bool {
 	return *value
 }
 
+// reservedOAuthParams lists OAuth2/OIDC parameters that the auth server
+// controls. They must never be overridden by client-supplied input, since
+// allowing override would be a security issue (e.g. swapping redirect_uri or
+// state). nonce is reserved here so it can't be pinned to a static value in a
+// provider's stored authorization_params; it is still allowed as a per-request
+// passthrough on the external redirect (see external.go).
+var reservedOAuthParams = []string{
+	"client_id",
+	"client_secret",
+	"redirect_uri",
+	"response_type",
+	"state",
+	"code_challenge",
+	"code_challenge_method",
+	"code_verifier",
+	"nonce",
+}
+
 // validateAuthorizationParams ensures no reserved OAuth parameters are overridden
 func validateAuthorizationParams(params map[string]interface{}) error {
 	if params == nil {
 		return nil
 	}
 
-	// Reserved OAuth2/OIDC parameters that should never be overridden
-	// These are set by the auth server and allowing override would be a security issue
-	reservedParams := []string{
-		"client_id",
-		"client_secret",
-		"redirect_uri",
-		"response_type",
-		"state",
-		"code_challenge",
-		"code_challenge_method",
-		"code_verifier",
-		"nonce", // We control nonce generation for security
-	}
-
 	for key, value := range params {
-		if slices.Contains(reservedParams, key) {
+		if slices.Contains(reservedOAuthParams, key) {
 			return apierrors.NewBadRequestError(
 				apierrors.ErrorCodeValidationFailed,
 				"Cannot override reserved OAuth parameter: %s", key,
@@ -662,6 +797,10 @@ func validateAuthorizationParams(params map[string]interface{}) error {
 
 	return nil
 }
+
+// fetchOIDCDiscovery is a variable so tests can create OIDC providers without
+// network access.
+var fetchOIDCDiscovery = fetchAndValidateDiscovery
 
 // fetchAndValidateDiscovery fetches the OIDC discovery document via the shared
 // utility, then applies admin-only validation: required fields per the OpenID
@@ -749,3 +888,18 @@ func validateAttributeMapping(mapping map[string]interface{}) error {
 	return nil
 }
 
+// validateCustomClaimsAllowlist ensures every allowlist entry is a non-empty
+// source claim key. Unlike attribute_mapping, these are opaque source keys
+// copied into custom_claims (not typed targets)
+func validateCustomClaimsAllowlist(allowlist []string) error {
+	for _, key := range allowlist {
+		if strings.TrimSpace(key) == "" {
+			return apierrors.NewBadRequestError(
+				apierrors.ErrorCodeValidationFailed,
+				"custom_claims_allowlist entries must be non-empty strings",
+			)
+		}
+	}
+
+	return nil
+}

@@ -114,7 +114,7 @@ func (a *API) web3GrantSolana(ctx context.Context, w http.ResponseWriter, r *htt
 		return apierrors.NewOAuthError("invalid_grant", "Solana message was issued too far in the future")
 	}
 
-	const providerType = "web3"
+	const providerType = Web3Provider
 	providerId := strings.Join([]string{
 		providerType,
 		params.Chain,
@@ -140,7 +140,7 @@ func (a *API) web3GrantSolana(ctx context.Context, w http.ResponseWriter, r *htt
 	var grantParams models.GrantParams
 	grantParams.FillGrantParams(r)
 
-	if err := a.triggerBeforeUserCreatedExternal(r, db, &userData, providerType); err != nil {
+	if err := a.triggerBeforeUserCreatedExternal(r, db, &userData, providerType, true); err != nil {
 		return err
 	}
 
@@ -260,7 +260,7 @@ func (a *API) web3GrantEthereum(ctx context.Context, w http.ResponseWriter, r *h
 		return apierrors.NewOAuthError("invalid_grant", "Ethereum message was issued too far in the future")
 	}
 
-	const providerType = "web3"
+	const providerType = Web3Provider
 	providerId := strings.Join([]string{
 		providerType,
 		params.Chain,
@@ -286,7 +286,7 @@ func (a *API) web3GrantEthereum(ctx context.Context, w http.ResponseWriter, r *h
 	var grantParams models.GrantParams
 	grantParams.FillGrantParams(r)
 
-	if err := a.triggerBeforeUserCreatedExternal(r, db, &userData, providerType); err != nil {
+	if err := a.triggerBeforeUserCreatedExternal(r, db, &userData, providerType, true); err != nil {
 		return err
 	}
 
