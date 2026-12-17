@@ -88,6 +88,12 @@ func NewKakaoProvider(ext conf.OAuthProviderConfiguration, scopes string) (OAuth
 		"profile_image",
 		"profile_nickname",
 	}
+	// Kakao only lets Biz apps enable the account_email consent item, and it
+	// rejects authorize requests containing a scope the app hasn't enabled
+	// (KOE205) before the user ever sees the consent screen. When email is
+	// optional ("Allow users without an email"), don't request it by default
+	// so non-Biz apps can sign in. Apps that still want the email can request
+	// it explicitly through the scopes parameter.
 	if !ext.EmailOptional {
 		oauthScopes = append([]string{"account_email"}, oauthScopes...)
 	}
