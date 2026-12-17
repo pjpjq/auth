@@ -24,8 +24,22 @@ func (ts *ExternalTestSuite) TestSignupExternalKakao() {
 	ts.Equal(ts.Config.External.Kakao.RedirectURI, q.Get("redirect_uri"))
 	ts.Equal(ts.Config.External.Kakao.ClientID, []string{q.Get("client_id")})
 	ts.Equal("code", q.Get("response_type"))
+	ts.Equal("account_email profile_image profile_nickname", q.Get("scope"))
 
 	assertValidOAuthState(ts, q.Get("state"), "kakao")
+}
+
+func (ts *ExternalTestSuite) TestSignupExternalKakaoEmailOptionalOmitsEmailScope() {
+	ts.Config.External.Kakao.EmailOptional = true
+	defer func() { ts.Config.External.Kakao.EmailOptional = false }()
+
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/authorize?provider=kakao", nil)
+	w := httptest.NewRecorder()
+	ts.API.handler.ServeHTTP(w, req)
+	ts.Require().Equal(http.StatusFound, w.Code)
+	u, err := url.Parse(w.Header().Get("Location"))
+	ts.Require().NoError(err, "redirect url parse failed")
+	ts.Equal("profile_image profile_nickname", u.Query().Get("scope"))
 }
 
 func KakaoTestSignupSetup(ts *ExternalTestSuite, tokenCount *int, userCount *int, code string, emails string) *httptest.Server {
@@ -103,6 +117,7 @@ func (ts *ExternalTestSuite) TestSignupExternalKakao_AuthorizationCode() {
 func (ts *ExternalTestSuite) TestSignupExternalKakao_AuthorizationCode_NoEmailWithEmailOptional() {
 	ts.Config.DisableSignup = false
 	ts.Config.External.Kakao.EmailOptional = true
+	defer func() { ts.Config.External.Kakao.EmailOptional = false }()
 	tokenCount, userCount := 0, 0
 	code := "authcode"
 	emails := `[{"primary": true, "verified": true}]`
